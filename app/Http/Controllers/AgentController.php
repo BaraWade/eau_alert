@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Models\Signalement;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Storage;
 
 class AgentController extends Controller
 {
@@ -83,55 +84,91 @@ class AgentController extends Controller
     }
     
     /**
-     * Mettre à jour le statut d'un signalement (SIMPLE SANS JSON)
+     * Mettre à jour le statut d'un signalement AVEC RAPPORT OBLIGATOIRE POUR RÉSOLU
      */
     public function updateStatut(Request $request, $id)
     {
-    dd('UPDATE STATUT APPELÉ', $request->all());    
-    $signalement = Signalement::findOrFail($id);
+        $signalement = Signalement::findOrFail($id);
         
         // Vérifier que l'agent a accès à ce signalement
         if ($signalement->agent_id !== Auth::id()) {
             return back()->with('error', 'Accès non autorisé.');
         }
         
-        $request->validate([
-            'statut' => 'required|in:en_cours,resolu,annule'
-        ]);
+        // Validation différente selon le statut
+        if ($request->statut == 'resolu') {
+            $request->validate([
+                'statut' => 'required|in:resolu',
+                'temps_passe' => 'required|numeric|min:0.5|max:100',
+                'rapport_observations' => 'required|string|min:20|max:2000',
+                'rapport_fichier' => 'nullable|file|mimes:jpg,jpeg,png,pdf,doc,docx|max:5120'
+            ]);
+        } else {
+            $request->validate([
+                'statut' => 'required|in:en_cours,annule'
+            ]);
+        }
         
         // Sauvegarder l'ancien statut
         $ancienStatut = $signalement->statut;
         
-        // Mettre à jour le statut
-        $signalement->update([
+        // Préparer les données de mise à jour
+        $updateData = [
             'statut' => $request->statut,
             'updated_at' => now()
-        ]);
-        
-        // Ajouter un commentaire si fourni
-        if ($request->filled('commentaire')) {
-            $commentaire = now()->format('d/m/Y H:i') . " - Statut changé de '{$ancienStatut}' à '{$request->statut}'\n";
-            $commentaire .= "Commentaire: " . $request->commentaire . "\n---\n";
-            
-            // Vérifier si la colonne existe
-            if ($signalement->getConnection()->getSchemaBuilder()->hasColumn($signalement->getTable(), 'commentaire_agent')) {
-                if ($signalement->commentaire_agent) {
-                    $signalement->commentaire_agent = $commentaire . $signalement->commentaire_agent;
-                } else {
-                    $signalement->commentaire_agent = $commentaire;
-                }
-                $signalement->save();
-            }
-        }
-        
-        // Message selon l'action
-        $messages = [
-            'en_cours' => 'Signalement pris en charge.',
-            'resolu' => 'Signalement marqué comme résolu.',
-            'annule' => 'Signalement annulé.'
         ];
         
-        return back()->with('success', $messages[$request->statut] ?? 'Statut mis à jour.');
+        // Si le signalement est marqué comme résolu, ajouter le rapport
+        if ($request->statut == 'resolu') {
+            $updateData['temps_passe'] = $request->temps_passe;
+            $updateData['rapport_observations'] = $request->rapport_observations;
+            $updateData['date_resolution'] = now();
+            $updateData['rapport_visible_admin'] = true;
+            
+            // Gérer le fichier de rapport s'il existe
+            if ($request->hasFile('rapport_fichier')) {
+                $fileName = 'rapport_' . $signalement->id . '_' . time() . '.' . 
+                           $request->file('rapport_fichier')->getClientOriginalExtension();
+                $path = $request->file('rapport_fichier')->storeAs('rapports', $fileName, 'public');
+                $updateData['rapport_fichier'] = $path;
+            }
+            
+            // Créer un commentaire spécial pour le rapport
+            $commentaire = "📋 **RAPPORT D'INTERVENTION CRÉÉ**\n\n";
+            $commentaire .= "✅ Signalement marqué comme RÉSOLU\n";
+            $commentaire .= "⏱️ Temps passé: " . $request->temps_passe . " heures\n";
+            $commentaire .= "📅 Date de résolution: " . now()->format('d/m/Y H:i') . "\n";
+            $commentaire .= "👤 Agent: " . Auth::user()->name . "\n";
+            $commentaire .= "🔒 Rapport visible par l'administrateur\n";
+            $commentaire .= "---\n";
+            
+            $message = 'Signalement marqué comme résolu. Rapport enregistré.';
+            
+        } else {
+            // Pour les autres statuts
+            $commentaire = now()->format('d/m/Y H:i') . " - Statut changé de '{$ancienStatut}' à '{$request->statut}'\n";
+            if ($request->filled('commentaire')) {
+                $commentaire .= "Commentaire: " . $request->commentaire . "\n";
+            }
+            $commentaire .= "---\n";
+            
+            $message = $request->statut == 'en_cours' ? 'Signalement pris en charge.' : 'Signalement annulé.';
+        }
+        
+        // Mettre à jour le signalement
+        $signalement->update($updateData);
+        
+        // Ajouter le commentaire
+        if ($signalement->getConnection()->getSchemaBuilder()->hasColumn($signalement->getTable(), 'commentaire_agent')) {
+            if ($signalement->commentaire_agent) {
+                $signalement->commentaire_agent = $commentaire . $signalement->commentaire_agent;
+            } else {
+                $signalement->commentaire_agent = $commentaire;
+            }
+            $signalement->save();
+        }
+        
+        return back()->with('success', $message);
     }
     
     /**
@@ -144,6 +181,11 @@ class AgentController extends Controller
         // Vérifier que l'agent a accès à ce signalement
         if ($signalement->agent_id !== Auth::id()) {
             return back()->with('error', 'Accès non autorisé.');
+        }
+        
+        // Empêcher d'ajouter des commentaires si le signalement est résolu
+        if ($signalement->statut == 'resolu') {
+            return back()->with('error', 'Impossible d\'ajouter un commentaire sur un signalement résolu.');
         }
         
         $request->validate([
@@ -192,6 +234,33 @@ class AgentController extends Controller
         }
         
         return response()->download($path, 'signalement-' . $signalement->id . '.jpg');
+    }
+    
+    /**
+     * Télécharger le fichier du rapport
+     */
+    public function downloadRapportFile($id)
+    {
+        $signalement = Signalement::findOrFail($id);
+        
+        // Vérifier que l'agent a accès à ce signalement
+        if ($signalement->agent_id !== Auth::id()) {
+            abort(403, 'Accès non autorisé.');
+        }
+        
+        if (!$signalement->rapport_fichier) {
+            abort(404, 'Aucun fichier de rapport disponible.');
+        }
+        
+        $path = storage_path('app/public/' . $signalement->rapport_fichier);
+        
+        if (!file_exists($path)) {
+            abort(404, 'Fichier non trouvé.');
+        }
+        
+        $fileName = 'rapport-signalement-' . $signalement->id . '.' . pathinfo($path, PATHINFO_EXTENSION);
+        
+        return response()->download($path, $fileName);
     }
     
     /**

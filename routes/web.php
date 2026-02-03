@@ -108,6 +108,12 @@ Route::middleware(['auth'])
     ->name('agent.')
     ->group(function () {
 
+    Route::get(
+    '/signalements/{id}/download-image',
+    [AgentController::class, 'downloadImage']
+)->name('signalements.download-image');
+
+
         Route::get('/dashboard', 
             [AgentController::class, 'dashboard']
         )->name('dashboard');
@@ -124,6 +130,27 @@ Route::middleware(['auth'])
     '/signalement/{id}/changer-statut',
     [AgentController::class, 'updateStatut']
 )->name('signalements.changer-statut');
-
+// routes/web.php (ajoutez temporairement)
+Route::get('/test-rapport', function() {
+    $signalement = \App\Models\Signalement::first();
+    
+    if (!$signalement) {
+        return "Créons d'abord un signalement de test...";
+    }
+    
+    // Tester l'ajout d'un rapport
+    $signalement->update([
+        'temps_passe' => 2.5,
+        'rapport_observations' => 'Ceci est un test de rapport. L\'intervention a été réalisée avec succès.',
+        'date_resolution' => now(),
+        'rapport_visible_admin' => true,
+        'statut' => 'resolu'
+    ]);
+    
+    return "Signalement #{$signalement->id} mis à jour avec rapport:<br>" .
+           "Temps passé: {$signalement->temps_passe}h<br>" .
+           "Rapport: " . substr($signalement->rapport_observations, 0, 50) . "...<br>" .
+           "Visible admin: " . ($signalement->rapport_visible_admin ? 'Oui' : 'Non');
+});
 
 });
